@@ -1,0 +1,7 @@
+[package]
+name = "github.com/hasirciogluhq/xl-jwt"
+description = "Signs, verifies and decodes JSON Web Tokens"
+license = "Apache-2.0"
+root = "src"
+
+[dependencies]
