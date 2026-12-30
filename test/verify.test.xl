@@ -1,0 +1,239 @@
+// What a verifier refuses, what a signer adds, and the cache. The clock is given, so nothing here depends on the day.
+from "std" import String, Result, Option, Vec, format
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
+from "std/encoding/base64" import base64UrlEncodeRaw
+from "../src/index" import Algorithm, Claim, Claims, JwtError, Signer, SignOptions, Verifier, VerifyOptions, VerifyingKey
+from "../src/index" import signingKey, verifyingKey, decodeUnverified
+from "keys" import RSA, RSA_PUBLIC, P256, P256_PUBLIC, P384, P384_PUBLIC, ED25519, ED25519_PUBLIC
+
+global SECRET: str = "0123456789abcdef0123456789abcdef"
+global OTHER: str = "fedcba9876543210fedcba9876543210"
+
+fn signer() -> Signer { return Signer(signingKey(Algorithm.HS256, &String(SECRET)).unwrap()) }
+fn token(payload: str) -> String { return signer().sign(&String(payload)).unwrap() }
+fn verifier(options: VerifyOptions) -> Verifier { return Verifier(verifyingKey(Algorithm.HS256, &String(SECRET)).unwrap(), options) }
+
+/// The answer as text, "ok" when the token was accepted.
+fn answer(v: *Verifier, token: *String, now: i64) -> String {
+    switch v.verifyAt(token, now) {
+        case Result.Ok(p) { return String("ok") }
+        case Result.Err(e) { return format("{}", &e) }
+    }
+}
+
+fn check(t: *T, options: VerifyOptions, payload: str, now: i64, want: str) {
+    local got = answer(&verifier(options), &token(payload), now)
+    local note = format("{}: {}", &String(payload), &got)
+    expect(t, got.equals(want), note.cstr())
+}
+
+fn plain() -> VerifyOptions { return VerifyOptions() }
+
+fn testTimes(t: *T) {
+    check(t, plain(), "{}", 0, "ok")
+    check(t, plain(), "{\"exp\":10}", 9, "ok")
+    check(t, plain(), "{\"exp\":10}", 10, "the token has expired")
+    check(t, plain(), "{\"nbf\":10}", 9, "the token is not valid yet")
+    check(t, plain(), "{\"iat\":10}", 9, "the token is not valid yet")
+    check(t, plain(), "{\"exp\":\"10\"}", 9, "the token has a wrong claim exp")
+    check(t, plain(), "{\"exp\":null}", 9, "the token has a wrong claim exp")
+    check(t, plain(), "{\"exp\":9999999999999999999999}", 9, "the token has a wrong claim exp")
+    local o = plain()
+    o.tolerance = 5
+    check(t, o, "{\"exp\":10}", 14, "ok")
+    o = plain()
+    o.maxAge = Option.Some(60)
+    check(t, o, "{\"iat\":10}", 71, "the token is too old")
+    o = plain()
+    o.maxAge = Option.Some(60)
+    check(t, o, "{}", 71, "the token has no claim iat")
+}
+
+fn withIssuers() -> VerifyOptions {
+    local o = plain()
+    o.issuers.push(String("a"))
+    o.issuers.push(String("b"))
+    return o
+}
+
+fn withAudiences() -> VerifyOptions {
+    local o = plain()
+    o.audiences.push(String("web"))
+    o.audiences.push(String("app"))
+    return o
+}
+
+fn testClaims(t: *T) {
+    check(t, withIssuers(), "{\"iss\":\"b\"}", 0, "ok")
+    check(t, withIssuers(), "{\"iss\":\"\\u0061\"}", 0, "ok")
+    check(t, withIssuers(), "{\"iss\":\"c\"}", 0, "the token has a wrong claim iss")
+    check(t, withIssuers(), "{\"iss\":[\"a\"]}", 0, "the token has a wrong claim iss")
+    check(t, withIssuers(), "{}", 0, "the token has no claim iss")
+    check(t, withAudiences(), "{\"aud\":\"app\"}", 0, "ok")
+    check(t, withAudiences(), "{\"aud\":[\"x\",\"web\"]}", 0, "ok")
+    check(t, withAudiences(), "{\"aud\":[\"x\"]}", 0, "the token has a wrong claim aud")
+    check(t, withAudiences(), "{\"aud\":[]}", 0, "the token has a wrong claim aud")
+    check(t, withAudiences(), "{\"aud\":[\"web\",1]}", 0, "the token has a wrong claim aud")
+    check(t, withAudiences(), "{}", 0, "the token has no claim aud")
+    local o = plain()
+    o.required.push(Claim.Id)
+    check(t, o, "{\"jti\":\"1\"}", 0, "ok")
+    o = plain()
+    o.required.push(Claim.ExpiresAt)
+    check(t, o, "{}", 0, "the token has no claim exp")
+    o = plain()
+    o.subjects.push(String("me"))
+    check(t, o, "{\"sub\":\"you\"}", 0, "the token has a wrong claim sub")
+}
+
+fn encoded(text: str) -> String {
+    local out = String()
+    out.reserve(2 * text.len + 4)
+    out.len = base64UrlEncodeRaw(text.ptr, text.len, out.ptr)
+    return out
+}
+
+/// A token with any header and payload that is signed right, as a program that knows the secret could make it.
+fn crafted(header: str, payload: str) -> String {
+    local text = encoded(header)
+    text.push(b'.')
+    text.append(&encoded(payload))
+    local signature: [u8; 512] = [0; 512]
+    local key = signingKey(Algorithm.HS256, &String(SECRET)).unwrap()
+    local n = key.sign(text.asStr(), &signature[0])
+    local tail: [u8; 64] = [0; 64]
+    local m = base64UrlEncodeRaw(&signature[0], n, &tail[0])
+    text.push(b'.')
+    for i in 0..m { text.push(tail[i]) }
+    return text
+}
+
+fn testMalformed(t: *T) {
+    local v = verifier(plain())
+    expect(t, answer(&v, &crafted("{\"typ\":\"JWT\",\"alg\":\"HS256\"}", "{}"), 0).equals("ok"), "another order in the header")
+    expect(t, answer(&v, &crafted("{\"alg\":\"none\"}", "{}"), 0).equals("no key for the algorithm and key id of the token"), "none")
+    expect(t, answer(&v, &crafted("{\"alg\":\"hs256\"}", "{}"), 0).equals("no key for the algorithm and key id of the token"), "case")
+    expect(t, answer(&v, &crafted("{\"alg\":\"HS256\",\"crit\":[\"x\"]}", "{}"), 0).equals("the token asks for an unknown extension"), "crit")
+    expect(t, answer(&v, &crafted("{\"alg\":\"HS256\"}", "[]"), 0).equals("the token is malformed"), "a payload that is a list")
+    expect(t, answer(&v, &crafted("{\"alg\":\"HS256\"}", "{\"exp\":1,\"exp\":9}"), 0).equals("the token is malformed"), "exp twice")
+    expect(t, answer(&v, &crafted("[]", "{}"), 0).equals("the token is malformed"), "a header that is a list")
+    // Deep nesting may not use up the stack.
+    local deep = String("{\"alg\":\"HS256\",\"x\":")
+    for _ in 0..40000 { deep.push(b'[') }
+    expect(t, answer(&v, &crafted(deep.asStr(), "{}"), 0).equals("the token is malformed"), "a deep header")
+    local good = token("{}")
+    for text in [String(""), String("."), String(".."), String("a.b"), String("a.b.c"), String("....")] {
+        expect(t, !answer(&v, text, 0).equals("ok"), "no token")
+    }
+    for n in 0..good.length() { expect(t, !answer(&v, &String(good.asStr()[..n]), 0).equals("ok"), "a cut token") }
+    local longer = good.clone()
+    longer.push(b'.')
+    expect(t, !answer(&v, &longer, 0).equals("ok"), "a fourth part")
+    local spaced = String(" ")
+    spaced.append(&good)
+    expect(t, !answer(&v, &spaced, 0).equals("ok"), "a space before it")
+}
+
+fn testLength(t: *T) {
+    local good = token("{}")
+    local o = plain()
+    o.maxLength = good.length()
+    expect(t, answer(&verifier(o), &good, 0).equals("ok"), "a token as long as the limit")
+    o = plain()
+    o.maxLength = good.length() - 1
+    expect(t, answer(&verifier(o), &good, 0).equals("the token is too long"), "one character more")
+}
+
+fn refused(algorithm: Algorithm, text: str, want: JwtError) -> bool {
+    switch verifyingKey(algorithm, &String(text)) {
+        case Result.Err(e) { return e == want }
+        case Result.Ok(k) { return false }
+    }
+}
+
+fn testKeys(t: *T) {
+    expect(t, refused(Algorithm.HS256, RSA_PUBLIC, JwtError.BadKey), "a public key is no secret")
+    expect(t, refused(Algorithm.HS256, "0123456789abcdef0123456789abcde", JwtError.WeakKey), "31 bytes")
+    expect(t, refused(Algorithm.HS384, SECRET, JwtError.WeakKey), "32 bytes for HS384")
+    expect(t, refused(Algorithm.ES256, P384_PUBLIC, JwtError.BadKey), "another curve")
+    expect(t, refused(Algorithm.RS256, P256_PUBLIC, JwtError.BadKey), "EC for RSA")
+    expect(t, refused(Algorithm.EdDSA, RSA_PUBLIC, JwtError.BadKey), "RSA for EdDSA")
+    expect(t, refused(Algorithm.RS256, RSA, JwtError.BadKey) && refused(Algorithm.RS256, "", JwtError.BadKey), "no public key")
+    expect(t, signingKey(Algorithm.RS256, &String(RSA_PUBLIC)).isErr() && signingKey(Algorithm.ES384, &String(P256)).isErr(), "to sign")
+    // A verifier for RSA whose public key an attacker used as a secret.
+    local v = Verifier(verifyingKey(Algorithm.RS256, &String(RSA_PUBLIC)).unwrap())
+    expect(t, answer(&v, &token("{}"), 0).equals("no key for the algorithm and key id of the token"), "HS256 at a verifier for RS256")
+}
+
+fn testKeyIds(t: *T) {
+    local keys = Vec<VerifyingKey>()
+    keys.push(verifyingKey(Algorithm.HS256, &String(OTHER), "old").unwrap())
+    keys.push(verifyingKey(Algorithm.HS256, &String(SECRET), "new").unwrap())
+    keys.push(verifyingKey(Algorithm.EdDSA, &String(ED25519_PUBLIC)).unwrap())
+    local v = Verifier(keys, plain())
+    local empty = String("{}")
+    local byNew = Signer(signingKey(Algorithm.HS256, &String(SECRET), "new").unwrap()).sign(&empty).unwrap()
+    local byOld = Signer(signingKey(Algorithm.HS256, &String(OTHER), "old").unwrap()).sign(&empty).unwrap()
+    local wrong = Signer(signingKey(Algorithm.HS256, &String(SECRET), "old").unwrap()).sign(&empty).unwrap()
+    local unknown = Signer(signingKey(Algorithm.HS256, &String(SECRET), "x").unwrap()).sign(&empty).unwrap()
+    local ed = Signer(signingKey(Algorithm.EdDSA, &String(ED25519), "any").unwrap()).sign(&empty).unwrap()
+    expect(t, answer(&v, &byNew, 0).equals("ok") && answer(&v, &byOld, 0).equals("ok"), "each id finds its key")
+    expect(t, answer(&v, &wrong, 0).equals("the signature is wrong"), "the id of another key")
+    expect(t, answer(&v, &unknown, 0).equals("no key for the algorithm and key id of the token"), "an unknown id")
+    expect(t, answer(&v, &token("{}"), 0).equals("ok"), "a token without an id")
+    expect(t, answer(&v, &ed, 0).equals("ok"), "a key without an id")
+}
+
+fn testSigner(t: *T) {
+    local o = SignOptions()
+    o.lifetime = Option.Some(60)
+    o.delay = Option.Some(5)
+    o.issuer = Option.Some(String("me"))
+    o.audiences.push(String("a"))
+    o.audiences.push(String("b"))
+    local s = Signer(signingKey(Algorithm.HS256, &String(SECRET)).unwrap(), o)
+    local made = decodeUnverified(&s.signAt(&String("{\"n\":1} "), 100).unwrap()).unwrap()
+    expect(t, made.payload.json().equals("{\"n\":1,\"iat\":100,\"exp\":160,\"nbf\":105,\"iss\":\"me\",\"aud\":[\"a\",\"b\"]}"), made.payload.json().cstr())
+    expect(t, made.header.text("alg").unwrap().equals("HS256"), "the header")
+    made = decodeUnverified(&s.signAt(&String("{\"exp\":7,\"iss\":\"x\",\"aud\":\"c\",\"nbf\":1,\"iat\":0}"), 100).unwrap()).unwrap()
+    expect(t, made.payload.json().equals("{\"exp\":7,\"iss\":\"x\",\"aud\":\"c\",\"nbf\":1,\"iat\":0}"), "claims that are there stay")
+    made = decodeUnverified(&s.signAt(&String("{}"), 0).unwrap()).unwrap()
+    expect(t, made.payload.number("exp").unwrap() == 60, "an empty payload")
+    for bad in [String(""), String("[]"), String("{\"a\":1"), String("{\"exp\":1,\"exp\":2}"), String("x")] {
+        expect(t, signer().sign(bad).isErr(), "a payload that is no object")
+    }
+    local claims = Claims()
+    claims.text("sub", "42")
+    expect(t, decodeUnverified(&signer().sign(&claims).unwrap()).unwrap().payload.text("sub").unwrap().equals("42"), "built claims")
+}
+
+fn testCache(t: *T) {
+    local o = plain()
+    o.cacheSize = 10
+    local v = verifier(o)
+    local short = token("{\"exp\":10,\"sub\":\"a\"}")
+    expect(t, answer(&v, &short, 5).equals("ok") && answer(&v, &short, 5).equals("ok"), "twice")
+    expect(t, v.verifyAt(&short, 5).unwrap().text("sub").unwrap().equals("a"), "the same payload")
+    expect(t, answer(&v, &short, 10).equals("the token has expired"), "a remembered token expires")
+    local changed = short.clone()
+    changed.ptr[changed.len - 20] = changed.at(changed.len - 20) == b'A' ? b'B' : b'A'
+    expect(t, answer(&v, &changed, 5).equals("the signature is wrong"), "a changed token is another one")
+    for i in 0..100 as i64 {
+        local payload = format("{{\"n\":{}}}", i)
+        expect(t, v.verifyAt(&token(payload.asStr()), 5).unwrap().number("n").unwrap() == i, "more tokens than places")
+    }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "times", testTimes)
+    test(&s, "claims", testClaims)
+    test(&s, "malformed tokens", testMalformed)
+    test(&s, "length", testLength)
+    test(&s, "keys", testKeys)
+    test(&s, "key ids", testKeyIds)
+    test(&s, "signer", testSigner)
+    test(&s, "cache", testCache)
+    return suiteRun(&s)
+}

@@ -1,0 +1,85 @@
+// Every algorithm: tokens of another program are accepted, own tokens too, and a changed one is refused.
+from "std" import String, Result
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
+from "../src/index" import Algorithm, JwtError, Signer, Verifier, signingKey, verifyingKey
+from "keys" import RSA, RSA_PUBLIC, P256, P256_PUBLIC, P256_CERTIFICATE, P384, P384_PUBLIC, P521, P521_PUBLIC, ED25519, ED25519_PUBLIC
+from "tokens" import HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EDDSA
+
+global SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+global PAYLOAD: str = "{\"sub\":\"1234567890\",\"n\":1}"
+
+/// Whether each character of the signature counts: a token with one changed is refused, whatever the place.
+fn refusesChanges(verifier: *Verifier, token: *String) -> bool {
+    local from0 = token.findLast(".") as usize + 1
+    for at in from0..token.length() {
+        local changed = token.clone()
+        changed.ptr[at] = token.at(at) == b'A' ? b'B' : b'A'
+        if verifier.verify(&changed).isOk() { return false }
+    }
+    return true
+}
+
+fn works(algorithm: Algorithm, secret: str, public: str, foreign: str) -> bool {
+    local signer = Signer(signingKey(algorithm, &String(secret)).unwrap())
+    local verifier = Verifier(verifyingKey(algorithm, &String(public)).unwrap())
+    local payload = String(PAYLOAD)
+    local token = signer.sign(&payload).unwrap()
+    if !verifier.verify(&token).unwrap().json().equals(PAYLOAD) { return false }
+    if !verifier.verify(&String(foreign)).unwrap().json().equals(PAYLOAD) { return false }
+    local other = String("{\"sub\":\"1234567891\",\"n\":1}")
+    local forged = String(signer.sign(&other).unwrap().asStr())
+    forged.len = forged.findLast(".") as usize
+    forged.append(token.asStr()[token.findLast(".") as usize..])
+    return verifier.verify(&forged).isErr() && refusesChanges(&verifier, &token)
+}
+
+fn testHmac(t: *T) {
+    expect(t, works(Algorithm.HS256, SECRET, SECRET, HS256), "HS256")
+    expect(t, works(Algorithm.HS384, SECRET, SECRET, HS384), "HS384")
+    expect(t, works(Algorithm.HS512, SECRET, SECRET, HS512), "HS512")
+}
+
+fn testRsa(t: *T) {
+    expect(t, works(Algorithm.RS256, RSA, RSA_PUBLIC, RS256), "RS256")
+    expect(t, works(Algorithm.RS384, RSA, RSA_PUBLIC, RS384), "RS384")
+    expect(t, works(Algorithm.RS512, RSA, RSA_PUBLIC, RS512), "RS512")
+    expect(t, works(Algorithm.PS256, RSA, RSA_PUBLIC, PS256), "PS256")
+    expect(t, works(Algorithm.PS384, RSA, RSA_PUBLIC, PS384), "PS384")
+    expect(t, works(Algorithm.PS512, RSA, RSA_PUBLIC, PS512), "PS512")
+}
+
+fn testCurves(t: *T) {
+    expect(t, works(Algorithm.ES256, P256, P256_PUBLIC, ES256), "ES256")
+    expect(t, works(Algorithm.ES256, P256, P256_CERTIFICATE, ES256), "ES256 with a certificate")
+    expect(t, works(Algorithm.ES384, P384, P384_PUBLIC, ES384), "ES384")
+    expect(t, works(Algorithm.ES512, P521, P521_PUBLIC, ES512), "ES512")
+    expect(t, works(Algorithm.EdDSA, ED25519, ED25519_PUBLIC, EDDSA), "EdDSA")
+}
+
+/// The example of RFC 7515 appendix A.1. Its key is not text and its payload has line breaks.
+fn testStandard(t: *T) {
+    local token = String("eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    local key: [u8; 64] = [
+        3, 35, 53, 75, 43, 15, 165, 188, 131, 126, 6, 101, 119, 123, 166, 143, 90, 179, 40, 230, 240, 84, 201, 40, 169, 15, 132, 178, 210, 80,
+        46, 191, 211, 251, 90, 146, 210, 6, 71, 239, 150, 138, 180, 195, 119, 98, 61, 34, 61, 46, 33, 114, 5, 46, 79, 8, 192, 205, 154, 245,
+        103, 208, 128, 163]
+    local secret = String()
+    for b in key { secret.push(*b) }
+    local verifier = Verifier(verifyingKey(Algorithm.HS256, &secret).unwrap())
+    local payload = verifier.verifyAt(&token, 1300819379).unwrap()
+    expect(t, payload.text("iss").unwrap().equals("joe") && payload.boolean("http://example.com/is_root").unwrap(), "claims")
+    switch verifier.verifyAt(&token, 1300819380) {
+        case Result.Err(e) { expect(t, e == JwtError.Expired, "expired at that very second") }
+        case Result.Ok(p) { expect(t, false, "accepted after its end") }
+    }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "HMAC", testHmac)
+    test(&s, "RSA", testRsa)
+    test(&s, "curves", testCurves)
+    test(&s, "the example of RFC 7515", testStandard)
+    return suiteRun(&s)
+}
