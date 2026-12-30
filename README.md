@@ -4,24 +4,43 @@ Signs, verifies and decodes JSON Web Tokens, for [xlang](https://github.com/hasi
 
 [![release](https://github.com/hasirciogluhq/xl-jwt/actions/workflows/release.yml/badge.svg)](https://github.com/hasirciogluhq/xl-jwt/actions/workflows/release.yml)
 
+## Status
+
+The project has just started: the package has no code to use and no release yet. This page says what it is built to do.
+
+## Goals
+
+- **Fast**: a key is prepared once and used for every token, and a verified token can be kept in a cache.
+- **Strict**: the caller names the algorithms it accepts. The header of a token never chooses one.
+- **All xlang**: no C library. The cryptography comes from [xl-crypto](https://github.com/hasirciogluhq/xl-crypto).
+
 ## Scope
 
-It is for:
+Signing, verifying and decoding tokens ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)) with these algorithms
+([RFC 7518](https://www.rfc-editor.org/rfc/rfc7518), [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)):
 
-- Signing, verifying and decoding tokens ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519))
-- HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512 and EdDSA
-- Checks of `exp`, `nbf`, `iat`, `aud`, `iss` and `sub`, with a tolerance for the clock
-- A cache of verified tokens, off unless asked for
+| Algorithms | Signature | Key |
+| --- | --- | --- |
+| HS256, HS384, HS512 | HMAC with SHA-2 | a shared secret |
+| RS256, RS384, RS512 | RSA PKCS#1 v1.5 | an RSA key pair |
+| PS256, PS384, PS512 | RSA-PSS | an RSA key pair |
+| ES256, ES384, ES512 | ECDSA on P-256, P-384 and P-521 | an EC key pair |
+| EdDSA | Ed25519 | an Ed25519 key pair |
+
+Verification also checks the claims:
+
+| Claim | Check |
+| --- | --- |
+| `exp`, `nbf`, `iat` | the time, with a tolerance for the clock |
+| `iss`, `sub`, `aud` | the values the caller expects |
+
+The cache of verified tokens is off unless asked for.
 
 It is not for:
 
-- Unsigned tokens (`none`), and choosing the algorithm by the header of a token: the caller names the ones it accepts
+- Unsigned tokens (`none`)
 - Encrypted tokens (JWE)
 - Fetching keys over the network
-
-## Status
-
-The project has just started and has no release yet.
 
 ## Install
 
