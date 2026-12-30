@@ -151,11 +151,15 @@ fn refused(algorithm: Algorithm, text: str, want: JwtError) -> bool {
     }
 }
 
+/// P256_PUBLIC with another last byte.
+const OFF_CURVE: str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJFf+KtQxIlUY3L3cQjJ0aLl0TXRN\nFrdymXsI55TvdKlO7Vy/IjUf6KSUUyXc4ePjlmkz/A6PB9uTwQyHu3SY1w==\n-----END PUBLIC KEY-----\n"
+
 fn testKeys(t: *T) {
     expect(t, refused(Algorithm.HS256, RSA_PUBLIC, JwtError.BadKey), "a public key is no secret")
     expect(t, refused(Algorithm.HS256, "0123456789abcdef0123456789abcde", JwtError.WeakKey), "31 bytes")
     expect(t, refused(Algorithm.HS384, SECRET, JwtError.WeakKey), "32 bytes for HS384")
     expect(t, refused(Algorithm.ES256, P384_PUBLIC, JwtError.BadKey), "another curve")
+    expect(t, refused(Algorithm.ES256, OFF_CURVE, JwtError.BadKey), "a point that is not on the curve")
     expect(t, refused(Algorithm.RS256, P256_PUBLIC, JwtError.BadKey), "EC for RSA")
     expect(t, refused(Algorithm.EdDSA, RSA_PUBLIC, JwtError.BadKey), "RSA for EdDSA")
     expect(t, refused(Algorithm.RS256, RSA, JwtError.BadKey) && refused(Algorithm.RS256, "", JwtError.BadKey), "no public key")

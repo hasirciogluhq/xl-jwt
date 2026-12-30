@@ -5,4 +5,4 @@ license = "Apache-2.0"
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-crypto" = "v0.1.0"
+"github.com/hasirciogluhq/xl-crypto" = "v0.2.0"

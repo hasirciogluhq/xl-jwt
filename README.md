@@ -88,10 +88,12 @@ Microseconds for one whole token with a payload of 100 bytes, on an Apple M3, on
 | HS256 | 0.6 | 0.9 | 0.3 |
 | HS512 | 0.8 | 1.1 | 0.3 |
 | EdDSA | 9.4 | 32 | 0.3 |
-| ES256 | 15 | 49 | 0.3 |
-| ES384 | 40 | 157 | 0.3 |
-| ES512 | 61 | 241 | 0.3 |
-| RS256, PS256 (2048 bits) | 510 | 13 | 0.4 |
+| ES256 | 15 | 20 | 0.3 |
+| ES384 | 40 | 62 | 0.3 |
+| ES512 | 61 | 92 | 0.3 |
+| RS256, PS256 (2048 bits) | 380 | 13 | 0.4 |
+
+A key is prepared once, so keep it. Preparing a public key for ES256 takes about 80 microseconds.
 
 It is not for:
 

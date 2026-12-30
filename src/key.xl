@@ -3,7 +3,8 @@ from "std" import String, Result, randomBytes
 from "github.com/hasirciogluhq/xl-crypto/hash" import HmacKey, hmacKeyInit, hmacWith, hmacVerify, digest, digestLen
 from "github.com/hasirciogluhq/xl-crypto/sig" import RsaKey, RsaPublicKey, rsaPublicKeyInit, rsaSignPkcs1With, rsaSignPssWith
 from "github.com/hasirciogluhq/xl-crypto/sig" import rsaVerifyPkcs1With, rsaVerifyPssWith
-from "github.com/hasirciogluhq/xl-crypto/sig" import ecdsaSignDeterministic, ecdsaVerify, ECDSA_P256, ECDSA_P384, ECDSA_P521
+from "github.com/hasirciogluhq/xl-crypto/sig" import ecdsaSignDeterministic, ECDSA_P256, ECDSA_P384, ECDSA_P521
+from "github.com/hasirciogluhq/xl-crypto/sig" import EcdsaPublicKey, ecdsaPublicKey, ecdsaVerifyWith
 from "github.com/hasirciogluhq/xl-crypto/sig" import Ed25519Key, ed25519KeyInit, ed25519SignWith, ed25519Verify
 from "github.com/hasirciogluhq/xl-crypto/x509" import PrivKey, privKeyParsePem, privKeyRsa, pubKeyParsePem, Cert
 from "github.com/hasirciogluhq/xl-crypto/x509" import KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
@@ -26,7 +27,6 @@ fn curveOf(algorithm: Algorithm) -> Curve {
 }
 
 struct Scalar { bytes: [u8; 66] }
-struct Point { x: [u8; 66], y: [u8; 66] }
 struct EdPoint { bytes: [u8; 32] }
 
 enum SigningMaterial {
@@ -39,7 +39,7 @@ enum SigningMaterial {
 enum VerifyingMaterial {
     Secret(Wiped<HmacKey>)
     Rsa(Wiped<RsaPublicKey>)
-    Ec(Wiped<Point>)
+    Ec(EcdsaPublicKey)
     Ed(Wiped<EdPoint>)
 }
 
@@ -98,11 +98,8 @@ fn publicMaterial(algorithm: Algorithm, c: *Cert) -> Result<VerifyingMaterial, J
     if familyOf(algorithm) == Family.Ecdsa {
         local curve = curveOf(algorithm)
         if c.keyType != curve.keyType { return Result.Err(JwtError.BadKey) }
-        local key = Wiped<Point>()
-        for i in 0..curve.size {
-            key.ptr.x[i] = c.ecPoint[1 + i]
-            key.ptr.y[i] = c.ecPoint[1 + curve.size + i]
-        }
+        // The key is refused here, not at its first token, when the point is not on the curve.
+        local key = ecdsaPublicKey(curve.id, &c.ecPoint[1], &c.ecPoint[1 + curve.size]).okOr(JwtError.BadKey)?
         return Result.Ok(VerifyingMaterial.Ec(key))
     }
     if c.keyType != KEY_RSA { return Result.Err(JwtError.BadKey) }
@@ -186,11 +183,11 @@ export class VerifyingKey {
                 return rsaVerifyPssWith(raw, sig, n, id, &hash[0], size)
             }
             case VerifyingMaterial.Ec(key) {
-                local raw = key.ptr
-                local curve = curveOf(self.algorithm)
-                if n != 2 * curve.size { return false }
+                local raw = &key
+                local half = curveOf(self.algorithm).size
+                if n != 2 * half { return false }
                 local size = hashed(self.algorithm, text, &hash[0])
-                return ecdsaVerify(curve.id, &raw.x[0], &raw.y[0], &hash[0], size, sig, &sig[curve.size])
+                return ecdsaVerifyWith(raw, &hash[0], size, sig, &sig[half])
             }
             case VerifyingMaterial.Ed(key) { return n == 64 && ed25519Verify(&key.ptr.bytes[0], text.ptr, text.len, sig) }
         }
