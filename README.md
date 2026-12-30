@@ -81,7 +81,7 @@ the time is checked again on each use of it.
 
 ## Speed
 
-Microseconds for one whole token with a payload of 100 bytes, on an Apple M3, one thread:
+Microseconds for one whole token with a payload of 100 bytes, on an Apple M3, one thread, built with `-O3`:
 
 | Algorithm | Sign | Verify | Verify from the cache |
 | --- | --- | --- | --- |
@@ -92,6 +92,9 @@ Microseconds for one whole token with a payload of 100 bytes, on an Apple M3, on
 | ES384 | 40 | 62 | 0.3 |
 | ES512 | 61 | 92 | 0.3 |
 | RS256, PS256 (2048 bits) | 380 | 13 | 0.4 |
+
+Build your program with `xl build -O3`. Without the flag nothing is optimized, and signing and verifying can take two to three times as
+long.
 
 A key is prepared once, so keep it. Preparing a public key for ES256 takes about 80 microseconds.
 
