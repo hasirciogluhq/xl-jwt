@@ -38,7 +38,7 @@ from "github.com/hasirciogluhq/xl-jwt" import signingKey, verifyingKey
 
 ## Status
 
-All of the scope below works and is tested on Linux, macOS and Windows. There is no release yet, so the API may still change.
+All of the scope below works and is tested on Linux, macOS and Windows. Until version 1.0 the API may still change.
 
 ## Goals
 
@@ -100,8 +100,6 @@ It is not for:
 - Fetching keys over the network
 
 ## Install
-
-After the first release:
 
 ```sh
 xl pkg install github.com/hasirciogluhq/xl-jwt
