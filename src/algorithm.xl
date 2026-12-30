@@ -1,0 +1,55 @@
+// The signature algorithms of RFC 7518 section 3 and RFC 8037, and what each needs.
+from "github.com/hasirciogluhq/xl-crypto/hash" import DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
+#if test
+from "std" import assert
+#endif
+
+export enum Algorithm: u8 { HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA }
+
+export enum Family: u8 { Hmac, RsaPkcs1, RsaPss, Ecdsa, Ed25519 }
+
+export fn familyOf(algorithm: Algorithm) -> Family {
+    switch algorithm {
+        case Algorithm.HS256, Algorithm.HS384, Algorithm.HS512 { return Family.Hmac }
+        case Algorithm.RS256, Algorithm.RS384, Algorithm.RS512 { return Family.RsaPkcs1 }
+        case Algorithm.PS256, Algorithm.PS384, Algorithm.PS512 { return Family.RsaPss }
+        case Algorithm.ES256, Algorithm.ES384, Algorithm.ES512 { return Family.Ecdsa }
+        case Algorithm.EdDSA { return Family.Ed25519 }
+    }
+}
+
+/// The value of `alg` in a header.
+export fn algorithmName(algorithm: Algorithm) -> str {
+    switch algorithm {
+        case Algorithm.HS256 { return "HS256" }
+        case Algorithm.HS384 { return "HS384" }
+        case Algorithm.HS512 { return "HS512" }
+        case Algorithm.RS256 { return "RS256" }
+        case Algorithm.RS384 { return "RS384" }
+        case Algorithm.RS512 { return "RS512" }
+        case Algorithm.PS256 { return "PS256" }
+        case Algorithm.PS384 { return "PS384" }
+        case Algorithm.PS512 { return "PS512" }
+        case Algorithm.ES256 { return "ES256" }
+        case Algorithm.ES384 { return "ES384" }
+        case Algorithm.ES512 { return "ES512" }
+        case Algorithm.EdDSA { return "EdDSA" }
+    }
+}
+
+/// The DIGEST_ id of the hash that is signed. EdDSA hashes by itself; its entry is not used.
+export fn digestOf(algorithm: Algorithm) -> i32 {
+    switch algorithm {
+        case Algorithm.HS256, Algorithm.RS256, Algorithm.PS256, Algorithm.ES256 { return DIGEST_SHA256 }
+        case Algorithm.HS384, Algorithm.RS384, Algorithm.PS384, Algorithm.ES384 { return DIGEST_SHA384 }
+        case Algorithm.HS512, Algorithm.RS512, Algorithm.PS512, Algorithm.ES512, Algorithm.EdDSA { return DIGEST_SHA512 }
+    }
+}
+
+#if test
+@test fn everyAlgorithmHasItsFamilyAndHash() {
+    assert!(familyOf(Algorithm.PS384) == Family.RsaPss && digestOf(Algorithm.PS384) == DIGEST_SHA384)
+    assert!(familyOf(Algorithm.ES512) == Family.Ecdsa && digestOf(Algorithm.ES512) == DIGEST_SHA512)
+    assert!(algorithmName(Algorithm.EdDSA) == "EdDSA" && algorithmName(Algorithm.HS256) == "HS256")
+}
+#endif

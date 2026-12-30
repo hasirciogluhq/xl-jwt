@@ -1,0 +1,104 @@
+// The claims of a payload: writing them, and finding the registered ones (RFC 7519 section 4.1) in one walk.
+from "std" import String, Vec, Option
+from "std/encoding/jsonfull" import JsonWriter
+from "object" import membersOf, means, isObject
+from "error" import Claim, claimName
+#if test
+from "std" import assert
+#endif
+
+/// The number of members of `Claim`.
+const CLAIMS: usize = 7
+
+/// Builds a payload. Names are not compared: a claim that is set twice makes the signer refuse it.
+export class Claims {
+    writer: JsonWriter
+
+    fn init(self) {
+        self.writer = JsonWriter()
+        self.writer.beginObject()
+    }
+
+    fn text(self, name: str, value: str) {
+        self.writer.key(name)
+        self.writer.valueString(value)
+    }
+
+    fn number(self, name: str, value: i64) {
+        self.writer.key(name)
+        self.writer.valueInt(value)
+    }
+
+    fn boolean(self, name: str, value: bool) {
+        self.writer.key(name)
+        self.writer.valueBool(value)
+    }
+
+    fn texts(self, name: str, values: *Vec<String>) {
+        self.writer.key(name)
+        self.writer.beginArray()
+        for v in values { self.writer.valueString(v.asStr()) }
+        self.writer.endArray()
+    }
+
+    /// The payload with the claims so far.
+    fn json(self) -> String {
+        local out = self.writer.out.clone()
+        out.push(b'}')
+        return out
+    }
+}
+
+/// The raw values of the registered claims in a payload; an empty one is not there. They point into the payload.
+export struct Registered {
+    values: [str; CLAIMS]
+    /// Whether the payload has any member.
+    any: bool
+}
+
+impl Registered {
+    fn of(self: *Registered, claim: Claim) -> str { return self.values[claim as u8 as usize] }
+}
+
+/// Nothing when `payload` is no JSON object or has a registered claim twice.
+export fn registeredIn(payload: *String) -> Option<Registered> {
+    local out = Registered { values: [""; CLAIMS], any: false }
+    local members = membersOf(payload.asStr())
+    for m in &members {
+        out.any = true
+        // Without an escape only a name of three letters can be one of them.
+        if m.name.len < 3 || (m.name.len > 3 && m.name[0] != b'\\' && m.name[1] != b'\\' && m.name[2] != b'\\') { continue }
+        for claim in [Claim.ExpiresAt, Claim.NotBefore, Claim.IssuedAt, Claim.Issuer, Claim.Subject, Claim.Audience, Claim.Id] {
+            if !means(m.name, claimName(*claim)) { continue }
+            local at = *claim as u8 as usize
+            if out.values[at].len > 0 { return Option.None }
+            out.values[at] = m.value
+        }
+    }
+    if members.failed { return Option.None }
+    return Option.Some(out)
+}
+
+#if test
+@test fn claimsBecomeJson() {
+    local c = Claims()
+    assert!(c.json().equals("{}"))
+    c.text("sub", "a\"b")
+    c.number("n", -5)
+    c.boolean("ok", true)
+    local list = Vec<String>()
+    list.push(String("x"))
+    list.push(String("y"))
+    c.texts("aud", &list)
+    assert!(c.json().equals("{\"sub\":\"a\\\"b\",\"n\":-5,\"ok\":true,\"aud\":[\"x\",\"y\"]}"))
+    assert!(isObject(c.json().asStr()))
+}
+
+@test fn registeredClaimsAreFound() {
+    local payload = String("{\"exp\":5,\"other\":1,\"\\u0069ss\":\"me\",\"x\\\\y\":2}")
+    local r = registeredIn(&payload).unwrap()
+    assert!(r.any && r.of(Claim.ExpiresAt) == "5" && r.of(Claim.Issuer) == "\"me\"" && r.of(Claim.Subject).len == 0)
+    assert!(registeredIn(&String("{\"exp\":1,\"\\u0065xp\":2}")).isNone())
+    assert!(registeredIn(&String("[]")).isNone() && !registeredIn(&String("{}")).unwrap().any)
+}
+#endif

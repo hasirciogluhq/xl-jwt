@@ -1,0 +1,21 @@
+// A secret on the heap that is overwritten before its memory is given back.
+from "std/mem/mem" import allocate, free
+from "github.com/hasirciogluhq/xl-crypto/ct" import secureZero
+
+/// Owns one `T`, which must be plain data. The value never moves, so no copy of it stays behind.
+export class Wiped<T> {
+    ptr: *T
+
+    /// All bytes zero, for the caller to fill through `ptr`.
+    fn init(self) {
+        self.ptr = allocate(sizeOf(T), alignOf(T)) as *T
+        secureZero(self.ptr as *u8, sizeOf(T))
+    }
+
+    fn drop(self) {
+        if self.ptr == nil { return }
+        secureZero(self.ptr as *u8, sizeOf(T))
+        free(self.ptr as *void)
+        self.ptr = nil
+    }
+}

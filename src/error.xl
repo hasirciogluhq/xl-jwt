@@ -1,0 +1,99 @@
+// Why a token or a key was refused.
+from "std" import String, Display
+
+/// A claim that verification checks.
+export enum Claim: u8 { ExpiresAt, NotBefore, IssuedAt, Issuer, Subject, Audience, Id }
+
+/// The name of the claim in a token (RFC 7519 section 4.1).
+export fn claimName(claim: Claim) -> str {
+    switch claim {
+        case Claim.ExpiresAt { return "exp" }
+        case Claim.NotBefore { return "nbf" }
+        case Claim.IssuedAt { return "iat" }
+        case Claim.Issuer { return "iss" }
+        case Claim.Subject { return "sub" }
+        case Claim.Audience { return "aud" }
+        case Claim.Id { return "jti" }
+    }
+}
+
+export enum JwtError {
+    /// The text is no token: not three parts, no base64url, or no JSON object where one belongs.
+    Malformed
+    /// The payload to sign is no JSON object, or it names a registered claim twice.
+    BadPayload
+    /// The header asks for something this package does not do (`crit`, RFC 7515 section 4.1.11).
+    Unsupported
+    /// The token is longer than the verifier accepts.
+    TooLong
+    /// No key of the verifier is for the algorithm and the key id that the token names.
+    NoKey
+    BadSignature
+    Expired
+    /// `nbf` or `iat` lies in the future.
+    NotYetValid
+    /// The token was issued longer ago than the verifier accepts.
+    TooOld
+    MissingClaim(Claim)
+    /// The claim has another value than the verifier expects, or a value of the wrong kind.
+    WrongClaim(Claim)
+    /// The key cannot be read or does not fit the algorithm.
+    BadKey
+    /// The key is shorter than RFC 7518 allows for the algorithm.
+    WeakKey
+    /// The key could not sign: its numbers do not belong together.
+    SigningFailed
+    /// The system does not know the time.
+    NoClock
+}
+
+/// A number of its own for each error, the claim included.
+fn codeOf(error: *JwtError) -> u32 {
+    switch *error {
+        case JwtError.Malformed { return 0 }
+        case JwtError.BadPayload { return 1 }
+        case JwtError.Unsupported { return 2 }
+        case JwtError.TooLong { return 3 }
+        case JwtError.NoKey { return 4 }
+        case JwtError.BadSignature { return 5 }
+        case JwtError.Expired { return 6 }
+        case JwtError.NotYetValid { return 7 }
+        case JwtError.TooOld { return 8 }
+        case JwtError.BadKey { return 9 }
+        case JwtError.WeakKey { return 10 }
+        case JwtError.SigningFailed { return 11 }
+        case JwtError.NoClock { return 12 }
+        case JwtError.MissingClaim(claim) { return 0x100 | claim as u8 as u32 }
+        case JwtError.WrongClaim(claim) { return 0x200 | claim as u8 as u32 }
+    }
+}
+
+export fn ==(a: *JwtError, b: *JwtError) -> bool { return codeOf(a) == codeOf(b) }
+
+impl Display for JwtError {
+    fn display(self, out: *String) {
+        switch *self {
+            case JwtError.Malformed { out.append("the token is malformed") }
+            case JwtError.BadPayload { out.append("the payload is no JSON object with single claims") }
+            case JwtError.Unsupported { out.append("the token asks for an unknown extension") }
+            case JwtError.TooLong { out.append("the token is too long") }
+            case JwtError.NoKey { out.append("no key for the algorithm and key id of the token") }
+            case JwtError.BadSignature { out.append("the signature is wrong") }
+            case JwtError.Expired { out.append("the token has expired") }
+            case JwtError.NotYetValid { out.append("the token is not valid yet") }
+            case JwtError.TooOld { out.append("the token is too old") }
+            case JwtError.MissingClaim(claim) {
+                out.append("the token has no claim ")
+                out.append(claimName(claim))
+            }
+            case JwtError.WrongClaim(claim) {
+                out.append("the token has a wrong claim ")
+                out.append(claimName(claim))
+            }
+            case JwtError.BadKey { out.append("the key is malformed or does not fit the algorithm") }
+            case JwtError.WeakKey { out.append("the key is too short for the algorithm") }
+            case JwtError.SigningFailed { out.append("the key cannot sign") }
+            case JwtError.NoClock { out.append("the system has no clock") }
+        }
+    }
+}

@@ -1,1 +1,8 @@
 // The import root of xl-jwt: what users import.
+export { Algorithm } from "algorithm"
+export { Claim, JwtError, claimName } from "error"
+export { SigningKey, VerifyingKey, signingKey, verifyingKey } from "key"
+export { Claims } from "claims"
+export { JsonObject } from "object"
+export { Signer, SignOptions } from "signer"
+export { Verifier, VerifyOptions, DecodedToken, decodeUnverified } from "verifier"

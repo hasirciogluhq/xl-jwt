@@ -1,0 +1,63 @@
+// The claims about time (RFC 7519 sections 4.1.4 to 4.1.6).
+from "std" import Option, Result
+from "claims" import Registered
+from "error" import Claim, JwtError
+from "object" import wholeNumber
+#if test
+from "std" import assert
+#endif
+
+/// Seconds since 1970. A bound that a token does not set is so far away that it never counts.
+export struct Times {
+    expiresAt: i64
+    notBefore: i64
+    issuedAt: i64
+    hasIssuedAt: bool
+}
+
+const FAR: i64 = 1000000000000000000
+
+fn timeOf(claims: *Registered, claim: Claim, missing: i64) -> Result<i64, JwtError> {
+    local value = claims.of(claim)
+    if value.len == 0 { return Result.Ok(missing) }
+    switch wholeNumber(value) {
+        case Option.Some(n) { return Result.Ok(n) }
+        case Option.None { return Result.Err(JwtError.WrongClaim(claim)) }
+    }
+}
+
+export fn timesOf(claims: *Registered) -> Result<Times, JwtError> {
+    return Result.Ok(Times {
+        expiresAt: timeOf(claims, Claim.ExpiresAt, FAR)?,
+        notBefore: timeOf(claims, Claim.NotBefore, -FAR)?,
+        issuedAt: timeOf(claims, Claim.IssuedAt, -FAR)?,
+        hasIssuedAt: claims.of(Claim.IssuedAt).len > 0
+    })
+}
+
+/// Compares the times with the clock. `tolerance` seconds are given to each side; `maxAge` counts from `iat`.
+export fn checkTimes(times: *Times, now: i64, tolerance: i64, maxAge: *Option<i64>) -> Result<bool, JwtError> {
+    if now - tolerance >= times.expiresAt { return Result.Err(JwtError.Expired) }
+    if now + tolerance < times.notBefore || now + tolerance < times.issuedAt { return Result.Err(JwtError.NotYetValid) }
+    switch *maxAge {
+        case Option.Some(age) {
+            if !times.hasIssuedAt { return Result.Err(JwtError.MissingClaim(Claim.IssuedAt)) }
+            if now - tolerance > times.issuedAt + age { return Result.Err(JwtError.TooOld) }
+        }
+        case Option.None { }
+    }
+    return Result.Ok(true)
+}
+
+#if test
+@test fn theBoundsAreExact() {
+    local t = Times { expiresAt: 100, notBefore: 50, issuedAt: 40, hasIssuedAt: true }
+    local none: Option<i64> = Option.None
+    assert!(checkTimes(&t, 50, 0, &none).isOk() && checkTimes(&t, 99, 0, &none).isOk())
+    assert!(checkTimes(&t, 100, 0, &none).isErr() && checkTimes(&t, 49, 0, &none).isErr())
+    assert!(checkTimes(&t, 104, 5, &none).isOk() && checkTimes(&t, 105, 5, &none).isErr())
+    assert!(checkTimes(&t, 45, 5, &none).isOk() && checkTimes(&t, 44, 5, &none).isErr())
+    local age: Option<i64> = Option.Some(20)
+    assert!(checkTimes(&t, 60, 0, &age).isOk() && checkTimes(&t, 61, 0, &age).isErr())
+}
+#endif

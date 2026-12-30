@@ -1,0 +1,190 @@
+// A JSON object that was checked once and is read by name: the header and the payload of a token.
+from "std" import String, Vec, Option, fromParts
+from "std/encoding/jsonfull" import jsonSkipRaw, jsonStringDecode, jsonMembers, jsonText
+#if test
+from "std" import assert
+#endif
+
+/// One member as it stands in the text: the name between its quotes, escapes not decoded, and the raw value.
+export struct Member { name: str, value: str }
+
+/// Walks over the members of a JSON object and checks the whole text on the way.
+export struct Members {
+    text: str
+    at: usize
+    /// Whether the text is no JSON object. It counts once `next` has given nothing.
+    failed: bool
+    started: bool
+}
+
+export fn membersOf(text: str) -> Members { return Members { text: text, at: 0, failed: false, started: false } }
+
+fn isBlank(c: u8) -> bool { return c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' }
+
+impl Members {
+    /// The next byte that is no white space, 0 at the end.
+    fn peek(self: *Members) -> u8 {
+        while self.at < self.text.len && isBlank(self.text[self.at]) { self.at++ }
+        return self.at < self.text.len ? self.text[self.at] : 0
+    }
+
+    fn fail(self: *Members) -> Option<Member> {
+        self.failed = true
+        self.at = self.text.len
+        return Option.None
+    }
+
+    /// Nothing but white space may follow the object.
+    fn finish(self: *Members) -> Option<Member> {
+        self.at++
+        self.peek()
+        if self.at < self.text.len { return self.fail() }
+        return Option.None
+    }
+
+    fn next(self: *Members) -> Option<Member> {
+        local c = self.peek()
+        if !self.started {
+            self.started = true
+            if c != b'{' { return self.fail() }
+            self.at++
+            c = self.peek()
+            if c == b'}' { return self.finish() }
+        } else {
+            if self.at >= self.text.len { return Option.None }
+            if c == b'}' { return self.finish() }
+            if c != b',' { return self.fail() }
+            self.at++
+            c = self.peek()
+        }
+        if c != b'"' { return self.fail() }
+        local name = jsonSkipRaw(self.text.ptr, self.text.len, &self.at)
+        if name.len == 0 || self.peek() != b':' { return self.fail() }
+        self.at++
+        local value = jsonSkipRaw(self.text.ptr, self.text.len, &self.at)
+        if value.len == 0 { return self.fail() }
+        // The object is not over yet, so an end of the text here is an error.
+        if self.peek() == 0 { return self.fail() }
+        return Option.Some(Member { name: fromParts(&name.ptr[1], name.len - 2), value: value })
+    }
+}
+
+fn hasEscape(raw: str) -> bool {
+    for i in 0..raw.len { if raw[i] == b'\\' { return true } }
+    return false
+}
+
+/// Whether the raw text of a JSON string, without its quotes, means `text`.
+export fn means(raw: str, text: str) -> bool {
+    if !hasEscape(raw) { return raw == text }
+    return jsonStringDecode(raw).equals(text)
+}
+
+export fn isText(value: str) -> bool { return value[0] == b'"' }
+
+/// What stands between the quotes of a raw JSON string.
+export fn inner(value: str) -> str { return fromParts(&value.ptr[1], value.len - 2) }
+
+/// The whole part of a raw JSON number. Nothing for another value, an exponent, or a number that needs more than 18 digits.
+export fn wholeNumber(value: str) -> Option<i64> {
+    local at: usize = value[0] == b'-' ? 1 : 0
+    local first = at
+    local out: i64 = 0
+    while at < value.len && value[at] >= b'0' && value[at] <= b'9' {
+        if at - first == 18 { return Option.None }
+        out = out * 10 + (value[at] - b'0') as i64
+        at++
+    }
+    if at == first { return Option.None }
+    for i in at..value.len { if value[i] == b'e' || value[i] == b'E' { return Option.None } }
+    return Option.Some(first == 1 ? 0 - out : out)
+}
+
+export class JsonObject {
+    source: String
+
+    /// Takes a text that `membersOf` has walked without a failure.
+    fn init(self, checked: String) { self.source = checked }
+
+    /// The object as it stood in the token.
+    fn json(self) -> *String { return &self.source }
+
+    /// The raw JSON of a member: a view into this object, empty when there is none. The last of two members with one name counts.
+    fn raw(self, name: str) -> str {
+        local found: str = ""
+        for m in membersOf(self.source.asStr()) { if means(m.name, name) { found = m.value } }
+        return found
+    }
+
+    fn has(self, name: str) -> bool { return self.raw(name).len > 0 }
+
+    /// The value of a member that is a string, decoded.
+    fn text(self, name: str) -> Option<String> {
+        local value = self.raw(name)
+        if value.len == 0 || !isText(value) { return Option.None }
+        return Option.Some(jsonStringDecode(inner(value)))
+    }
+
+    /// The value of a member that is a number. A fraction is cut off.
+    fn number(self, name: str) -> Option<i64> {
+        local value = self.raw(name)
+        if value.len == 0 { return Option.None }
+        return wholeNumber(value)
+    }
+
+    fn boolean(self, name: str) -> Option<bool> {
+        local value = self.raw(name)
+        if value == "true" { return Option.Some(true) }
+        if value == "false" { return Option.Some(false) }
+        return Option.None
+    }
+
+    /// The strings of a member that is an array of strings or one string, as `aud` may be. Nothing for another value.
+    fn texts(self, name: str) -> Option<Vec<String>> {
+        local out = Vec<String>()
+        local value = self.raw(name)
+        if value.len == 0 { return Option.None }
+        if isText(value) {
+            out.push(jsonStringDecode(inner(value)))
+            return Option.Some(out)
+        }
+        if value[0] != b'[' { return Option.None }
+        local list = String(value)
+        for item in jsonMembers(&list, 0) {
+            if list.at(item.at) != b'"' { return Option.None }
+            out.push(jsonText(&list, item.at, item.end))
+        }
+        return Option.Some(out)
+    }
+}
+
+/// Checks that `text` is one JSON object.
+export fn isObject(text: str) -> bool {
+    local members = membersOf(text)
+    for m in &members { }
+    return !members.failed
+}
+
+#if test
+@test fn onlyObjectsAreAccepted() {
+    assert!(isObject("{}") && isObject(" { \"a\" : [1, {\"b\":null}] , \"c\":\"}\" } "))
+    assert!(!isObject("") && !isObject("[]") && !isObject("{") && !isObject("{} x") && !isObject("{}{}") && !isObject("{,}"))
+    assert!(!isObject("{\"a\":1") && !isObject("{\"a\":1,}") && !isObject("{\"a\"}") && !isObject("{\"a\":}") && !isObject("{a:1}"))
+    assert!(!isObject("{\"a\":1 \"b\":2}") && !isObject("{\"a\":1}}") && !isObject("{\"a\":01}"))
+}
+
+@test fn membersAreReadByName() {
+    local o = JsonObject(String("{\"sub\":\"a\\u0062\",\"n\":-12.9,\"yes\":true,\"\\u0065xp\":7,\"aud\":[\"x\",\"y\"],\"n2\":1e3,\"mix\":[\"x\",1]}"))
+    assert!(o.text("sub").unwrap().equals("ab") && o.number("n").unwrap() == -12 && o.boolean("yes").unwrap())
+    assert!(o.number("exp").unwrap() == 7)
+    assert!(o.texts("aud").unwrap().length() == 2 && o.texts("sub").unwrap().length() == 1)
+    assert!(o.text("n").isNone() && o.number("sub").isNone() && o.number("n2").isNone() && o.texts("mix").isNone())
+    assert!(!o.has("missing") && o.text("missing").isNone())
+}
+
+@test fn numbersHaveALimit() {
+    assert!(wholeNumber("999999999999999999").unwrap() == 999999999999999999)
+    assert!(wholeNumber("1000000000000000000").isNone())
+    assert!(wholeNumber("null").isNone() && wholeNumber("0").unwrap() == 0)
+}
+#endif

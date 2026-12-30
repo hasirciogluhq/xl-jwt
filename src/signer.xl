@@ -1,0 +1,131 @@
+// Signing tokens.
+from "std" import String, Vec, Option, Result
+from "std/encoding/jsonfull" import JsonWriter
+from "std/sys" import sysClockSeconds
+from "base64url" import appendEncoded, encodedLength
+from "claims" import Claims, Registered, registeredIn
+from "error" import Claim, JwtError, claimName
+from "key" import SigningKey, MAX_SIGNATURE
+
+/// What a signer adds to each payload. A claim that the payload has already is kept as it is.
+export class SignOptions {
+    /// Seconds from the signing to `exp`.
+    lifetime: Option<i64>
+    /// Seconds from the signing to `nbf`.
+    delay: Option<i64>
+    /// Whether `iat` is set. A lifetime or a delay sets it too.
+    issuedAt: bool
+    issuer: Option<String>
+    subject: Option<String>
+    /// One is written as a string, more as an array.
+    audiences: Vec<String>
+
+    fn init(self) {
+        self.lifetime = Option.None
+        self.delay = Option.None
+        self.issuedAt = false
+        self.issuer = Option.None
+        self.subject = Option.None
+        self.audiences = Vec<String>()
+    }
+}
+
+/// Makes tokens with one key. It does not change after it is made, so several threads may use one.
+export class Signer {
+    key: SigningKey
+    options: SignOptions
+    needsTime: bool
+    addsClaims: bool
+
+    fn init(self, key: SigningKey, options: SignOptions) {
+        self.key = key
+        self.needsTime = options.issuedAt || options.lifetime.isSome() || options.delay.isSome()
+        self.addsClaims = self.needsTime || options.issuer.isSome() || options.subject.isSome() || !options.audiences.isEmpty()
+        self.options = options
+    }
+
+    fn init(self, key: SigningKey) { self.init(key, SignOptions()) }
+
+    /// The token of `payload`, a JSON object.
+    fn sign(self, payload: *String) -> Result<String, JwtError> {
+        local now: i64 = self.needsTime ? sysClockSeconds() : 0
+        if now < 0 { return Result.Err(JwtError.NoClock) }
+        return self.signAt(payload, now)
+    }
+
+    fn sign(self, claims: *Claims) -> Result<String, JwtError> { return self.sign(&claims.json()) }
+
+    /// `sign` at a given time, in seconds since 1970.
+    fn signAt(self, payload: *String, now: i64) -> Result<String, JwtError> {
+        switch registeredIn(payload) {
+            case Option.None { return Result.Err(JwtError.BadPayload) }
+            case Option.Some(given) {
+                if !self.addsClaims { return self.token(payload) }
+                return self.token(&self.completed(payload, &given, now))
+            }
+        }
+    }
+
+    /// The payload with the claims of the options that it lacks.
+    fn completed(self, payload: *String, given: *Registered, now: i64) -> String {
+        local w = JsonWriter()
+        local end = payload.findLast("}") as usize
+        w.out.append(payload.asStr()[..end])
+        w.needComma = given.any
+        if self.needsTime { addNumber(&w, given, Claim.IssuedAt, now) }
+        switch self.options.lifetime {
+            case Option.Some(seconds) { addNumber(&w, given, Claim.ExpiresAt, now + seconds) }
+            case Option.None { }
+        }
+        switch self.options.delay {
+            case Option.Some(seconds) { addNumber(&w, given, Claim.NotBefore, now + seconds) }
+            case Option.None { }
+        }
+        addText(&w, given, Claim.Issuer, &self.options.issuer)
+        addText(&w, given, Claim.Subject, &self.options.subject)
+        local audiences = &self.options.audiences
+        if !audiences.isEmpty() && given.of(Claim.Audience).len == 0 {
+            w.key(claimName(Claim.Audience))
+            if audiences.length() == 1 {
+                w.valueString(audiences.first().asStr())
+            } else {
+                w.beginArray()
+                for a in audiences { w.valueString(a.asStr()) }
+                w.endArray()
+            }
+        }
+        w.endObject()
+        return w.out.clone()
+    }
+
+    fn token(self, payload: *String) -> Result<String, JwtError> {
+        local out = String()
+        out.reserve(self.key.header.length() + encodedLength(payload.length()) + encodedLength(MAX_SIGNATURE) + 2)
+        out.append(&self.key.header)
+        out.push(b'.')
+        appendEncoded(&out, payload.ptr, payload.length())
+        local signature: [u8; MAX_SIGNATURE] = [0; MAX_SIGNATURE]
+        local n = self.key.sign(out.asStr(), &signature[0])
+        if n == 0 { return Result.Err(JwtError.SigningFailed) }
+        out.push(b'.')
+        appendEncoded(&out, &signature[0], n)
+        return Result.Ok(out)
+    }
+}
+
+fn addNumber(w: *JsonWriter, given: *Registered, claim: Claim, value: i64) {
+    if given.of(claim).len > 0 { return }
+    w.key(claimName(claim))
+    w.valueInt(value)
+}
+
+fn addText(w: *JsonWriter, given: *Registered, claim: Claim, value: *Option<String>) {
+    if given.of(claim).len > 0 { return }
+    switch *value {
+        case Option.Some(text) {
+            w.key(claimName(claim))
+            w.valueString(text.asStr())
+        }
+        case Option.None { }
+    }
+}

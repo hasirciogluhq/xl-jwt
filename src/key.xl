@@ -1,0 +1,221 @@
+// Keys, prepared once for any number of tokens. A key belongs to one algorithm, so a token can never use it for another one.
+from "std" import String, Result, randomBytes
+from "github.com/hasirciogluhq/xl-crypto/hash" import HmacKey, hmacKeyInit, hmacWith, hmacVerify, digest, digestLen
+from "github.com/hasirciogluhq/xl-crypto/sig" import RsaKey, RsaPublicKey, rsaPublicKeyInit, rsaSignPkcs1With, rsaSignPssWith
+from "github.com/hasirciogluhq/xl-crypto/sig" import rsaVerifyPkcs1With, rsaVerifyPssWith
+from "github.com/hasirciogluhq/xl-crypto/sig" import ecdsaSignDeterministic, ecdsaVerify, ECDSA_P256, ECDSA_P384, ECDSA_P521
+from "github.com/hasirciogluhq/xl-crypto/sig" import Ed25519Key, ed25519KeyInit, ed25519SignWith, ed25519Verify
+from "github.com/hasirciogluhq/xl-crypto/x509" import PrivKey, privKeyParsePem, privKeyRsa, pubKeyParsePem, Cert
+from "github.com/hasirciogluhq/xl-crypto/x509" import KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
+from "algorithm" import Algorithm, Family, familyOf, digestOf
+from "error" import JwtError
+from "header" import headerText
+from "wiped" import Wiped
+
+/// The longest signature: RSA with 4096 bits.
+export const MAX_SIGNATURE: usize = 512
+/// Room for a decoded public key or a certificate.
+const MAX_DER: usize = 8192
+
+struct Curve { id: i32, keyType: i32, size: usize }
+
+fn curveOf(algorithm: Algorithm) -> Curve {
+    if algorithm == Algorithm.ES256 { return Curve { id: ECDSA_P256, keyType: KEY_EC_P256, size: 32 } }
+    if algorithm == Algorithm.ES384 { return Curve { id: ECDSA_P384, keyType: KEY_EC_P384, size: 48 } }
+    return Curve { id: ECDSA_P521, keyType: KEY_EC_P521, size: 66 }
+}
+
+struct Scalar { bytes: [u8; 66] }
+struct Point { x: [u8; 66], y: [u8; 66] }
+struct EdPoint { bytes: [u8; 32] }
+
+enum SigningMaterial {
+    Secret(Wiped<HmacKey>)
+    Rsa(Wiped<RsaKey>)
+    Ec(Wiped<Scalar>)
+    Ed(Wiped<Ed25519Key>)
+}
+
+enum VerifyingMaterial {
+    Secret(Wiped<HmacKey>)
+    Rsa(Wiped<RsaPublicKey>)
+    Ec(Wiped<Point>)
+    Ed(Wiped<EdPoint>)
+}
+
+/// The hash of `text` that `algorithm` signs; gives its length.
+fn hashed(algorithm: Algorithm, text: str, out: *u8) -> usize {
+    local id = digestOf(algorithm)
+    digest(id, text.ptr, text.len, out)
+    return digestLen(id)
+}
+
+/// A secret for HMAC. RFC 7518 section 3.2 asks for at least the length of the hash. A PEM text is refused: a public key that is taken for
+/// the secret lets everyone sign.
+fn hmacKey(algorithm: Algorithm, secret: *String) -> Result<Wiped<HmacKey>, JwtError> {
+    if secret.contains("-----BEGIN ") { return Result.Err(JwtError.BadKey) }
+    if secret.length() < digestLen(digestOf(algorithm)) { return Result.Err(JwtError.WeakKey) }
+    local key = Wiped<HmacKey>()
+    hmacKeyInit(key.ptr, digestOf(algorithm), secret.ptr, secret.length())
+    return Result.Ok(key)
+}
+
+/// RFC 7518 sections 3.3 and 3.5 ask for 2048 bits or more.
+fn isLongModulus(n: *u8, len: usize) -> bool {
+    local first: usize = 0
+    while first < len && n[first] == 0 { first++ }
+    return len - first > 256 || (len - first == 256 && n[first] >= 0x80)
+}
+
+fn privateMaterial(algorithm: Algorithm, k: *PrivKey) -> Result<SigningMaterial, JwtError> {
+    if familyOf(algorithm) == Family.Ed25519 {
+        if k.keyType != KEY_ED25519 { return Result.Err(JwtError.BadKey) }
+        local key = Wiped<Ed25519Key>()
+        ed25519KeyInit(key.ptr, &k.d[0])
+        return Result.Ok(SigningMaterial.Ed(key))
+    }
+    if familyOf(algorithm) == Family.Ecdsa {
+        local curve = curveOf(algorithm)
+        if k.keyType != curve.keyType { return Result.Err(JwtError.BadKey) }
+        local key = Wiped<Scalar>()
+        for i in 0..curve.size { key.ptr.bytes[i] = k.d[i] }
+        return Result.Ok(SigningMaterial.Ec(key))
+    }
+    if k.keyType != KEY_RSA { return Result.Err(JwtError.BadKey) }
+    if !isLongModulus(&k.n[0], k.nLen) { return Result.Err(JwtError.WeakKey) }
+    local key = Wiped<RsaKey>()
+    if !privKeyRsa(k, key.ptr) { return Result.Err(JwtError.BadKey) }
+    return Result.Ok(SigningMaterial.Rsa(key))
+}
+
+fn publicMaterial(algorithm: Algorithm, c: *Cert) -> Result<VerifyingMaterial, JwtError> {
+    if familyOf(algorithm) == Family.Ed25519 {
+        if c.keyType != KEY_ED25519 { return Result.Err(JwtError.BadKey) }
+        local key = Wiped<EdPoint>()
+        for i in 0..32 as usize { key.ptr.bytes[i] = c.ecPoint[i] }
+        return Result.Ok(VerifyingMaterial.Ed(key))
+    }
+    if familyOf(algorithm) == Family.Ecdsa {
+        local curve = curveOf(algorithm)
+        if c.keyType != curve.keyType { return Result.Err(JwtError.BadKey) }
+        local key = Wiped<Point>()
+        for i in 0..curve.size {
+            key.ptr.x[i] = c.ecPoint[1 + i]
+            key.ptr.y[i] = c.ecPoint[1 + curve.size + i]
+        }
+        return Result.Ok(VerifyingMaterial.Ec(key))
+    }
+    if c.keyType != KEY_RSA { return Result.Err(JwtError.BadKey) }
+    if !isLongModulus(c.rsaN, c.rsaNLen) { return Result.Err(JwtError.WeakKey) }
+    local key = Wiped<RsaPublicKey>()
+    if !rsaPublicKeyInit(key.ptr, c.rsaN, c.rsaNLen, c.rsaE, c.rsaELen) { return Result.Err(JwtError.BadKey) }
+    return Result.Ok(VerifyingMaterial.Rsa(key))
+}
+
+/// What signs tokens. It may be used from several threads at once.
+export class SigningKey {
+    algorithm: Algorithm
+    /// The header that its tokens have, encoded.
+    header: String
+    material: SigningMaterial
+
+    fn init(self, algorithm: Algorithm, id: str, material: SigningMaterial) {
+        self.algorithm = algorithm
+        self.header = headerText(algorithm, id)
+        self.material = material
+    }
+
+    /// Writes the signature of `text` to `out[0..MAX_SIGNATURE]` and gives its length, 0 when the key cannot sign.
+    fn sign(self, text: str, out: *u8) -> usize {
+        local hash: [u8; 64] = [0; 64]
+        switch self.material {
+            case SigningMaterial.Secret(key) {
+                hmacWith(key.ptr, text.ptr, text.len, out)
+                return digestLen(digestOf(self.algorithm))
+            }
+            case SigningMaterial.Rsa(key) {
+                local raw = key.ptr
+                local n = hashed(self.algorithm, text, &hash[0])
+                local id = digestOf(self.algorithm)
+                if familyOf(self.algorithm) == Family.RsaPkcs1 { return rsaSignPkcs1With(raw, id, &hash[0], n, out) }
+                local salt: [u8; 64] = [0; 64]
+                randomBytes(&salt[0], n)
+                return rsaSignPssWith(raw, id, &hash[0], n, &salt[0], out)
+            }
+            case SigningMaterial.Ec(key) {
+                local raw = key.ptr
+                local curve = curveOf(self.algorithm)
+                hashed(self.algorithm, text, &hash[0])
+                local made = ecdsaSignDeterministic(curve.id, &raw.bytes[0], digestOf(self.algorithm), &hash[0], out, &out[curve.size])
+                return made ? 2 * curve.size : 0
+            }
+            case SigningMaterial.Ed(key) {
+                ed25519SignWith(key.ptr, text.ptr, text.len, out)
+                return 64
+            }
+        }
+    }
+}
+
+/// What verifies tokens. It may be used from several threads at once.
+export class VerifyingKey {
+    algorithm: Algorithm
+    /// The key id, empty when the key has none.
+    id: String
+    /// The header that `SigningKey` writes for this key, encoded.
+    header: String
+    material: VerifyingMaterial
+
+    fn init(self, algorithm: Algorithm, id: str, material: VerifyingMaterial) {
+        self.algorithm = algorithm
+        self.id = String(id)
+        self.header = headerText(algorithm, id)
+        self.material = material
+    }
+
+    /// Whether `sig[0..n]` is the signature of `text`.
+    fn verify(self, text: str, sig: *u8, n: usize) -> bool {
+        local hash: [u8; 64] = [0; 64]
+        switch self.material {
+            case VerifyingMaterial.Secret(key) { return hmacVerify(key.ptr, text.ptr, text.len, sig, n) }
+            case VerifyingMaterial.Rsa(key) {
+                local raw = key.ptr
+                local size = hashed(self.algorithm, text, &hash[0])
+                local id = digestOf(self.algorithm)
+                if familyOf(self.algorithm) == Family.RsaPkcs1 { return rsaVerifyPkcs1With(raw, sig, n, id, &hash[0], size) }
+                return rsaVerifyPssWith(raw, sig, n, id, &hash[0], size)
+            }
+            case VerifyingMaterial.Ec(key) {
+                local raw = key.ptr
+                local curve = curveOf(self.algorithm)
+                if n != 2 * curve.size { return false }
+                local size = hashed(self.algorithm, text, &hash[0])
+                return ecdsaVerify(curve.id, &raw.x[0], &raw.y[0], &hash[0], size, sig, &sig[curve.size])
+            }
+            case VerifyingMaterial.Ed(key) { return n == 64 && ed25519Verify(&key.ptr.bytes[0], text.ptr, text.len, sig) }
+        }
+    }
+}
+
+/// Prepares a key that signs with `algorithm`. `text` is the secret itself for HS256, HS384 and HS512, and a private key in PEM (PKCS#8,
+/// PKCS#1 or SEC1, not encrypted) for the others. `id` becomes the `kid` of the header; an empty one is left out.
+export fn signingKey(algorithm: Algorithm, text: *String, id: str = "") -> Result<SigningKey, JwtError> {
+    if familyOf(algorithm) == Family.Hmac {
+        return Result.Ok(SigningKey(algorithm, id, SigningMaterial.Secret(hmacKey(algorithm, text)?)))
+    }
+    local k = Wiped<PrivKey>()
+    if !privKeyParsePem(text.ptr, text.length(), k.ptr) { return Result.Err(JwtError.BadKey) }
+    return Result.Ok(SigningKey(algorithm, id, privateMaterial(algorithm, k.ptr)?))
+}
+
+/// Prepares a key that verifies tokens of `algorithm`. `text` is the secret itself for HS256, HS384 and HS512, and for the others a public
+/// key or a certificate in PEM; of a certificate only the key is used. A key with an `id` is not used for a token that names another `kid`.
+export fn verifyingKey(algorithm: Algorithm, text: *String, id: str = "") -> Result<VerifyingKey, JwtError> {
+    if familyOf(algorithm) == Family.Hmac {
+        return Result.Ok(VerifyingKey(algorithm, id, VerifyingMaterial.Secret(hmacKey(algorithm, text)?)))
+    }
+    local der: [u8; MAX_DER] = [0; MAX_DER]
+    local c: Cert = Cert { }
+    if !pubKeyParsePem(text.ptr, text.length(), &der[0], MAX_DER, &c) { return Result.Err(JwtError.BadKey) }
+    return Result.Ok(VerifyingKey(algorithm, id, publicMaterial(algorithm, &c)?))
+}

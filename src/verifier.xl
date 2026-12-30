@@ -1,0 +1,192 @@
+// Verifying tokens: the signature first, then the claims.
+from "std" import String, Vec, Option, Result
+from "std/sys" import sysClockSeconds
+from "algorithm" import algorithmName
+from "base64url" import decode, decodedLength
+from "cache" import TokenCache, hashOf
+from "claims" import Registered, registeredIn
+from "error" import Claim, JwtError
+from "header" import Header, Parts, split, readHeader, decodedPart
+from "key" import VerifyingKey, MAX_SIGNATURE
+from "object" import JsonObject, isText, inner, means
+from "times" import Times, timesOf, checkTimes
+
+/// What a verifier asks of a token beside its signature. `exp`, `nbf` and `iat` are always compared with the clock when they are there.
+export class VerifyOptions {
+    /// The accepted values of `iss`; none: it is not checked. A token without the claim is refused when there are some.
+    issuers: Vec<String>
+    subjects: Vec<String>
+    /// The token must be for one of them; none: `aud` is not checked.
+    audiences: Vec<String>
+    /// Claims that a token must have.
+    required: Vec<Claim>
+    /// Seconds that the clocks may differ.
+    tolerance: i64
+    /// Seconds since `iat` after which a token is refused.
+    maxAge: Option<i64>
+    /// Longer tokens are refused unread.
+    maxLength: usize
+    /// How many verified tokens are remembered; 0: none. It pays for every algorithm but HS256, HS384 and HS512.
+    cacheSize: usize
+
+    fn init(self) {
+        self.issuers = Vec<String>()
+        self.subjects = Vec<String>()
+        self.audiences = Vec<String>()
+        self.required = Vec<Claim>()
+        self.tolerance = 0
+        self.maxAge = Option.None
+        self.maxLength = 65536
+        self.cacheSize = 0
+    }
+}
+
+/// Verifies tokens with one or more keys. It does not change after it is made, but for its cache, which has a lock; so several threads may
+/// use one.
+export class Verifier {
+    keys: Vec<VerifyingKey>
+    options: VerifyOptions
+    cache: Option<TokenCache>
+
+    fn init(self, keys: Vec<VerifyingKey>, options: VerifyOptions) {
+        self.keys = keys
+        self.cache = Option.None
+        if options.cacheSize > 0 { self.cache = Option.Some(TokenCache(options.cacheSize)) }
+        self.options = options
+    }
+
+    fn init(self, key: VerifyingKey, options: VerifyOptions) {
+        local keys = Vec<VerifyingKey>()
+        keys.push(key)
+        self.init(keys, options)
+    }
+
+    fn init(self, key: VerifyingKey) { self.init(key, VerifyOptions()) }
+
+    /// The payload of `token` when its signature and its claims are right.
+    fn verify(self, token: *String) -> Result<JsonObject, JwtError> {
+        local now = sysClockSeconds()
+        if now < 0 { return Result.Err(JwtError.NoClock) }
+        return self.verifyAt(token, now)
+    }
+
+    /// `verify` at a given time, in seconds since 1970.
+    fn verifyAt(self, token: *String, now: i64) -> Result<JsonObject, JwtError> {
+        if token.length() > self.options.maxLength { return Result.Err(JwtError.TooLong) }
+        local times = Times { }
+        switch self.cache {
+            case Option.None { return Result.Ok(JsonObject(self.checked(token, now, &times)?)) }
+            case Option.Some(cache) {
+                local hash = hashOf(token)
+                switch cache.find(&hash, &times) {
+                    case Option.Some(payload) {
+                        checkTimes(&times, now, self.options.tolerance, &self.options.maxAge)?
+                        return Result.Ok(JsonObject(payload))
+                    }
+                    case Option.None { }
+                }
+                local payload = self.checked(token, now, &times)?
+                cache.put(&hash, &payload, times)
+                return Result.Ok(JsonObject(payload))
+            }
+        }
+    }
+
+    /// The payload of a token that passed every check, with its times in `times`.
+    fn checked(self, token: *String, now: i64, times: *Times) -> Result<String, JwtError> {
+        local parts = split(token).okOr(JwtError.Malformed)?
+        self.checkSignature(&parts)?
+        local payload = decodedPart(parts.payload)?
+        local claims = registeredIn(&payload).okOr(JwtError.Malformed)?
+        *times = timesOf(&claims)?
+        checkTimes(times, now, self.options.tolerance, &self.options.maxAge)?
+        self.checkClaims(&claims)?
+        return Result.Ok(payload)
+    }
+
+    fn checkSignature(self, parts: *Parts) -> Result<bool, JwtError> {
+        local signature: [u8; MAX_SIGNATURE] = [0; MAX_SIGNATURE]
+        local n = decodedLength(parts.signature.len)
+        if n == 0 || n > MAX_SIGNATURE || !decode(parts.signature.ptr, parts.signature.len, &signature[0]) {
+            return Result.Err(JwtError.BadSignature)
+        }
+        // Most headers are the usual one of a key, which needs no reading.
+        for key in &self.keys {
+            if key.header.equals(parts.header) && key.verify(parts.signed, &signature[0], n) { return Result.Ok(true) }
+        }
+        local json = decodedPart(parts.header)?
+        local header = readHeader(&json)?
+        local tried = false
+        for key in &self.keys {
+            if !isFor(key, &header) { continue }
+            tried = true
+            if !key.header.equals(parts.header) && key.verify(parts.signed, &signature[0], n) { return Result.Ok(true) }
+        }
+        return Result.Err(tried ? JwtError.BadSignature : JwtError.NoKey)
+    }
+
+    fn checkClaims(self, claims: *Registered) -> Result<bool, JwtError> {
+        for claim in &self.options.required {
+            if claims.of(*claim).len == 0 { return Result.Err(JwtError.MissingClaim(*claim)) }
+        }
+        checkText(claims, Claim.Issuer, &self.options.issuers)?
+        checkText(claims, Claim.Subject, &self.options.subjects)?
+        return checkAudience(claims, &self.options.audiences)
+    }
+}
+
+/// A key without an id is for every token of its algorithm, and a token without a `kid` may be of any key.
+fn isFor(key: *VerifyingKey, header: *Header) -> bool {
+    if !means(header.algorithm, algorithmName(key.algorithm)) { return false }
+    return !header.hasId || key.id.length() == 0 || means(header.id, key.id.asStr())
+}
+
+fn isOneOf(raw: str, accepted: *Vec<String>) -> bool {
+    for a in accepted { if means(raw, a.asStr()) { return true } }
+    return false
+}
+
+fn checkText(claims: *Registered, claim: Claim, accepted: *Vec<String>) -> Result<bool, JwtError> {
+    if accepted.isEmpty() { return Result.Ok(true) }
+    local value = claims.of(claim)
+    if value.len == 0 { return Result.Err(JwtError.MissingClaim(claim)) }
+    if !isText(value) || !isOneOf(inner(value), accepted) { return Result.Err(JwtError.WrongClaim(claim)) }
+    return Result.Ok(true)
+}
+
+/// `aud` is one string or an array of strings (RFC 7519 section 4.1.3).
+fn checkAudience(claims: *Registered, accepted: *Vec<String>) -> Result<bool, JwtError> {
+    local value = claims.of(Claim.Audience)
+    if accepted.isEmpty() || (value.len > 0 && isText(value)) { return checkText(claims, Claim.Audience, accepted) }
+    if value.len == 0 { return Result.Err(JwtError.MissingClaim(Claim.Audience)) }
+    local whole = String("{\"aud\":")
+    whole.append(value)
+    whole.push(b'}')
+    switch JsonObject(whole).texts("aud") {
+        case Option.Some(given) {
+            for g in &given { for a in accepted { if g.equals(a) { return Result.Ok(true) } } }
+        }
+        case Option.None { }
+    }
+    return Result.Err(JwtError.WrongClaim(Claim.Audience))
+}
+
+/// A token that was only read.
+export class DecodedToken {
+    header: JsonObject
+    payload: JsonObject
+    fn init(self, header: JsonObject, payload: JsonObject) {
+        self.header = header
+        self.payload = payload
+    }
+}
+
+/// Reads a token without a look at its signature or its claims: everyone can have written what it says.
+export fn decodeUnverified(token: *String) -> Result<DecodedToken, JwtError> {
+    local parts = split(token).okOr(JwtError.Malformed)?
+    local header = decodedPart(parts.header)?
+    readHeader(&header)?
+    local payload = decodedPart(parts.payload)?
+    if registeredIn(&payload).isNone() { return Result.Err(JwtError.Malformed) }
+    return Result.Ok(DecodedToken(JsonObject(header), JsonObject(payload)))
+}

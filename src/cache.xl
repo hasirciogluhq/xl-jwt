@@ -1,0 +1,112 @@
+// Tokens whose signature was found right, so that it is not computed again. The cache holds the SHA-256 of a token, not the token.
+from "std" import String, Vec, Option, Mutex, mutexLock, mutexUnlock
+from "github.com/hasirciogluhq/xl-crypto/hash" import sha256
+from "times" import Times
+#if test
+from "std" import assert
+#endif
+
+/// A token can lie in one of so many places; the one that was not used for the longest time makes room.
+const WAYS: usize = 4
+
+export struct TokenHash { bytes: [u8; 32] }
+
+export fn hashOf(token: *String) -> TokenHash {
+    local out = TokenHash { bytes: [0; 32] }
+    sha256(token.ptr, token.length(), &out.bytes[0])
+    return out
+}
+
+fn isSame(a: *TokenHash, b: *TokenHash) -> bool {
+    for i in 0..32 as usize { if a.bytes[i] != b.bytes[i] { return false } }
+    return true
+}
+
+class Slot {
+    hash: TokenHash
+    /// When it was used last, counted in uses of the cache; 0 while the slot is empty.
+    used: u64
+    payload: String
+    /// Compared with the clock on each use.
+    times: Times
+    fn init(self) {
+        self.hash = TokenHash { bytes: [0; 32] }
+        self.used = 0
+        self.payload = String()
+        self.times = Times { }
+    }
+}
+
+/// Holds a fixed number of tokens. Several threads may use it.
+export class TokenCache {
+    lock: Mutex
+    slots: Vec<Slot>
+    uses: u64
+
+    /// Room for at least `size` tokens.
+    fn init(self, size: usize) {
+        self.lock = Mutex { state: 0 }
+        self.uses = 0
+        self.slots = Vec<Slot>()
+        local count = (size + WAYS - 1) / WAYS * WAYS
+        self.slots.reserve(count)
+        for _ in 0..count { self.slots.push(Slot()) }
+    }
+
+    /// The first slot that `hash` may lie in.
+    fn home(self, hash: *TokenHash) -> usize {
+        local n: u64 = 0
+        for i in 0..8 as usize { n = n << 8 | hash.bytes[i] as u64 }
+        return (n % (self.slots.length() / WAYS) as u64) as usize * WAYS
+    }
+
+    /// The payload of the token, with its times in `times`.
+    fn find(self, hash: *TokenHash, times: *Times) -> Option<String> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local home = self.home(hash)
+        for i in home..home + WAYS {
+            local slot = self.slots.get(i)
+            if slot.used == 0 || !isSame(&slot.hash, hash) { continue }
+            self.uses += 1
+            slot.used = self.uses
+            *times = slot.times
+            return Option.Some(slot.payload.clone())
+        }
+        return Option.None
+    }
+
+    fn put(self, hash: *TokenHash, payload: *String, times: Times) {
+        local copy = payload.clone()
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local home = self.home(hash)
+        local oldest = self.slots.get(home)
+        for i in home..home + WAYS {
+            local slot = self.slots.get(i)
+            if slot.used != 0 && isSame(&slot.hash, hash) { return }
+            if slot.used < oldest.used { oldest = slot }
+        }
+        self.uses += 1
+        oldest.used = self.uses
+        oldest.hash = *hash
+        oldest.payload = copy
+        oldest.times = times
+    }
+}
+
+#if test
+@test fn theOldestTokenMakesRoom() {
+    local cache = TokenCache(3)                                 // four places, one home
+    for i in 0..4 {
+        local name = String()
+        name.push(b'a' + i as u8)
+        cache.put(&hashOf(&name), &name, Times { })
+    }
+    local times = Times { }
+    assert!(cache.find(&hashOf(&String("a")), &times).unwrap().equals("a"))
+    cache.put(&hashOf(&String("e")), &String("e"), Times { })
+    assert!(cache.find(&hashOf(&String("b")), &times).isNone())
+    assert!(cache.find(&hashOf(&String("a")), &times).isSome() && cache.find(&hashOf(&String("e")), &times).isSome())
+}
+#endif

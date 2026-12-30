@@ -1,0 +1,123 @@
+// Base64url without padding (RFC 4648 section 5), as RFC 7515 section 2 asks for. Decoding is strict: every byte string has exactly one
+// accepted text, so a signature cannot be written in a second way.
+from "std" import String
+#if test
+from "std" import assert
+#endif
+
+const ALPHABET: *u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+/// The mark of a byte outside the alphabet. The 6-bit values never have this bit.
+const BAD: u8 = 0x80
+const VALUES: [u8; 256] = values()
+
+fn values() -> [u8; 256] {
+    local out: [u8; 256] = [BAD; 256]
+    for i in 0..26 as usize {
+        out[b'A' as usize + i] = i as u8
+        out[b'a' as usize + i] = (26 + i) as u8
+    }
+    for i in 0..10 as usize { out[b'0' as usize + i] = (52 + i) as u8 }
+    out[b'-' as usize] = 62
+    out[b'_' as usize] = 63
+    return out
+}
+
+/// How many characters `n` bytes become.
+export fn encodedLength(n: usize) -> usize { return n / 3 * 4 + (n % 3 * 4 + 2) / 3 }
+
+/// How many bytes `n` characters become, when they are valid.
+export fn decodedLength(n: usize) -> usize { return n / 4 * 3 + n % 4 * 3 / 4 }
+
+/// Writes the text of `data[0..n]` to `out[0..encodedLength(n)]`.
+export fn encode(data: *u8, n: usize, out: *u8) {
+    local at: usize = 0
+    local to: usize = 0
+    while n - at >= 3 {
+        local v = (data[at] as u32) << 16 | (data[at + 1] as u32) << 8 | data[at + 2] as u32
+        out[to] = ALPHABET[(v >> 18) as usize]
+        out[to + 1] = ALPHABET[(v >> 12 & 63) as usize]
+        out[to + 2] = ALPHABET[(v >> 6 & 63) as usize]
+        out[to + 3] = ALPHABET[(v & 63) as usize]
+        at += 3
+        to += 4
+    }
+    local left = n - at
+    if left == 0 { return }
+    local v = (data[at] as u32) << 16
+    if left == 2 { v |= (data[at + 1] as u32) << 8 }
+    out[to] = ALPHABET[(v >> 18) as usize]
+    out[to + 1] = ALPHABET[(v >> 12 & 63) as usize]
+    if left == 2 { out[to + 2] = ALPHABET[(v >> 6 & 63) as usize] }
+}
+
+/// Writes the bytes of `text[0..n]` to `out[0..decodedLength(n)]`. False for a character outside the alphabet, a length that no text has,
+/// or a last character with bits that are not used.
+export fn decode(text: *u8, n: usize, out: *u8) -> bool {
+    if n % 4 == 1 { return false }
+    local at: usize = 0
+    local to: usize = 0
+    local seen: u8 = 0
+    while n - at >= 4 {
+        local a = VALUES[text[at] as usize]
+        local b = VALUES[text[at + 1] as usize]
+        local c = VALUES[text[at + 2] as usize]
+        local d = VALUES[text[at + 3] as usize]
+        seen |= a | b | c | d
+        local v = (a as u32) << 18 | (b as u32) << 12 | (c as u32) << 6 | d as u32
+        out[to] = (v >> 16) as u8
+        out[to + 1] = (v >> 8) as u8
+        out[to + 2] = v as u8
+        at += 4
+        to += 3
+    }
+    local left = n - at
+    if left == 0 { return seen & BAD == 0 }
+    local a = VALUES[text[at] as usize]
+    local b = VALUES[text[at + 1] as usize]
+    seen |= a | b
+    out[to] = a << 2 | b >> 4
+    if left == 2 { return seen & BAD == 0 && b & 15 == 0 }
+    local c = VALUES[text[at + 2] as usize]
+    seen |= c
+    out[to + 1] = b << 4 | c >> 2
+    return seen & BAD == 0 && c & 3 == 0
+}
+
+/// Appends the text of `data[0..n]` to `out`.
+export fn appendEncoded(out: *String, data: *u8, n: usize) {
+    local size = encodedLength(n)
+    if size == 0 { return }
+    out.reserve(out.len + size)
+    encode(data, n, &out.ptr[out.len])
+    out.len += size
+    out.ptr[out.len] = 0
+}
+
+#if test
+fn roundTrip(bytes: str, text: str) -> bool {
+    local made = String()
+    appendEncoded(&made, bytes.ptr, bytes.len)
+    local back: [u8; 16] = [0; 16]
+    if !made.equals(text) || decodedLength(text.len) != bytes.len || !decode(text.ptr, text.len, &back[0]) { return false }
+    for i in 0..bytes.len { if back[i] != bytes[i] { return false } }
+    return true
+}
+
+@test fn vectorsOfTheStandard() {
+    assert!(roundTrip("", "") && roundTrip("f", "Zg") && roundTrip("fo", "Zm8") && roundTrip("foo", "Zm9v"))
+    assert!(roundTrip("foob", "Zm9vYg") && roundTrip("fooba", "Zm9vYmE") && roundTrip("foobar", "Zm9vYmFy"))
+    assert!(roundTrip("\xfb\xff\xfe", "-__-"))
+}
+
+fn accepts(text: str) -> bool {
+    local out: [u8; 16] = [0; 16]
+    return decode(text.ptr, text.len, &out[0])
+}
+
+@test fn onlyOneTextPerValue() {
+    assert!(!accepts("Z") && !accepts("Zm9vY"))
+    assert!(!accepts("Zg==") && !accepts("+//+") && !accepts("Zm 9") && !accepts("Zm9v\n"))
+    assert!(!accepts("Zh") && !accepts("Zm9"))
+    assert!(!accepts("Zm9\xff"))
+}
+#endif

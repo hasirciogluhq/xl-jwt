@@ -1,0 +1,116 @@
+// The header of a token (RFC 7515 section 4).
+from "std" import String, Option, Result, fromParts
+from "std/encoding/jsonfull" import JsonWriter
+from "algorithm" import Algorithm, algorithmName
+from "base64url" import appendEncoded, decode, decodedLength
+from "error" import JwtError
+from "object" import membersOf, means, isText, inner
+#if test
+from "std" import assert
+#endif
+
+/// The encoded header of the tokens that a key makes: `alg`, `typ` and, when it is not empty, `kid`.
+export fn headerText(algorithm: Algorithm, id: str) -> String {
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("alg")
+    w.valueString(algorithmName(algorithm))
+    w.key("typ")
+    w.valueString("JWT")
+    if id.len > 0 {
+        w.key("kid")
+        w.valueString(id)
+    }
+    w.endObject()
+    local out = String()
+    appendEncoded(&out, w.out.ptr, w.out.length())
+    return out
+}
+
+/// A part of a token, decoded.
+export fn decodedPart(part: str) -> Result<String, JwtError> {
+    local out = String()
+    local n = decodedLength(part.len)
+    if n == 0 { return Result.Err(JwtError.Malformed) }
+    out.reserve(n)
+    if !decode(part.ptr, part.len, out.ptr) { return Result.Err(JwtError.Malformed) }
+    out.len = n
+    out.ptr[n] = 0
+    return Result.Ok(out)
+}
+
+/// What a header says about the key. Both are raw JSON strings without their quotes.
+export struct Header {
+    algorithm: str
+    hasId: bool
+    id: str
+}
+
+/// Reads a decoded header. The result points into `json`.
+export fn readHeader(json: *String) -> Result<Header, JwtError> {
+    local out = Header { algorithm: "", hasId: false, id: "" }
+    local members = membersOf(json.asStr())
+    for m in &members {
+        if means(m.name, "crit") { return Result.Err(JwtError.Unsupported) }
+        if means(m.name, "alg") {
+            if !isText(m.value) || out.algorithm.len > 0 { return Result.Err(JwtError.Malformed) }
+            out.algorithm = inner(m.value)
+        } else if means(m.name, "kid") {
+            if !isText(m.value) || out.hasId { return Result.Err(JwtError.Malformed) }
+            out.hasId = true
+            out.id = inner(m.value)
+        }
+    }
+    if members.failed || out.algorithm.len == 0 { return Result.Err(JwtError.Malformed) }
+    return Result.Ok(out)
+}
+
+/// The three parts of a compact token as they stand in it.
+export struct Parts {
+    header: str
+    payload: str
+    signature: str
+    /// The header and the payload with the dot between them.
+    signed: str
+}
+
+/// Nothing when the token has not exactly two dots.
+export fn split(token: *String) -> Option<Parts> {
+    local text = token.asStr()
+    local first = dotFrom(text, 0)
+    if first == text.len { return Option.None }
+    local second = dotFrom(text, first + 1)
+    if second == text.len || dotFrom(text, second + 1) != text.len { return Option.None }
+    return Option.Some(Parts {
+        header: text[..first], payload: text[first + 1..second], signature: text[second + 1..], signed: text[..second]
+    })
+}
+
+/// The place of the next dot, or the length of the text.
+fn dotFrom(text: str, from0: usize) -> usize {
+    for i in from0..text.len { if text[i] == b'.' { return i } }
+    return text.len
+}
+
+#if test
+@test fn aTokenHasThreeParts() {
+    local token = String("a.bc.d")
+    local parts = split(&token).unwrap()
+    assert!(parts.header == "a" && parts.payload == "bc" && parts.signature == "d" && parts.signed == "a.bc")
+    assert!(split(&String("")).isNone() && split(&String("a.b")).isNone() && split(&String("a.b.c.d")).isNone())
+    assert!(split(&String("..")).isSome())
+}
+
+@test fn theHeaderIsTheUsualOne() {
+    assert!(headerText(Algorithm.HS256, "").equals("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
+}
+
+@test fn aHeaderNamesItsAlgorithmOnce() {
+    local good = String("{\"kid\":\"k\",\"alg\":\"ES256\"}")
+    local h = readHeader(&good).unwrap()
+    assert!(h.algorithm == "ES256" && h.hasId && h.id == "k")
+    assert!(readHeader(&String("{}")).isErr() && readHeader(&String("{\"alg\":1}")).isErr())
+    assert!(readHeader(&String("{\"alg\":\"HS256\",\"alg\":\"none\"}")).isErr())
+    assert!(readHeader(&String("{\"alg\":\"HS256\",\"crit\":[\"b64\"]}")).isErr())
+}
+#endif
